@@ -12,13 +12,17 @@ import argparse
 import base64
 from collections import Counter
 import contextlib
+import ctypes
 import datetime as dt
+import errno
+from functools import lru_cache
 import hashlib
 import html
 import json
 import os
 import platform
 import plistlib
+import random
 import re
 import shutil
 import sqlite3
@@ -307,62 +311,139 @@ def database_salt(path: Path) -> str:
     return header.hex()
 
 
-class Snapshot:
-    """只读快照：db + -wal + -shm 成套复制，撕裂自检重拍。
+_CLONE_NOFOLLOW = 0x0001
+_CLONE_FALLBACK_ERRNOS = frozenset({
+    errno.EXDEV,
+    errno.ENOTSUP,
+    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    errno.ENOSYS,
+})
+_WAL_HEADER_BYTES = 32
+_SNAPSHOT_JITTER_MIN_S = 0.010
+_SNAPSHOT_JITTER_MAX_S = 0.050
 
-    微信并发写入时，逐文件复制会产生撕裂副本——db 页与 -wal 记录分属两个时刻，
-    SQLite 回放后校验和失败，只读打开报 unable to open database file。
-    判据是复制前后源 db/-wal 的 (size, mtime) 指纹一致；撕裂则清场重拍（有限次，带退避）。
-    -shm 是 WAL 索引且被微信持续触碰，不参与一致性判据。
+
+@lru_cache(maxsize=1)
+def _darwin_clonefile():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.clonefile
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _clone_or_copy(source: Path, target: Path) -> bool:
+    """Clone source -> target via macOS APFS clonefile(2) (CLONE_NOFOLLOW).
+
+    Falls back to shutil.copy2 ONLY on EXDEV/ENOTSUP/non-macOS.
+    Returns True if APFS clonefile succeeded, False if shutil.copy2 was used.
+    """
+    if sys.platform == "darwin":
+        fn = _darwin_clonefile()
+        if fn is not None:
+            ctypes.set_errno(0)
+            rc = fn(os.fsencode(source), os.fsencode(target), _CLONE_NOFOLLOW)
+            if rc == 0:
+                return True
+            err = ctypes.get_errno()
+            if err not in _CLONE_FALLBACK_ERRNOS:
+                raise OSError(err, os.strerror(err), str(source), None, str(target))
+    shutil.copy2(source, target)
+    return False
+
+
+class Snapshot:
+    """只读隔离快照：仅克隆/复制 db + 可选 -wal（绝不触碰或复制 -shm），撕裂自检重拍。
+
+    微信并发写入时，逐文件复制会产生撕裂副本——db 页与 -wal 记录分属两个时刻；
+    同时绝不复制活库 -shm，让 SQLite 在私有临时目录内重建干净的私有 -shm，避免
+    触发宿主 SIGBUS。
+    判据是复制前后源 db/-wal 的 (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
+    及 -wal 前 32 字节头（捕获 4MB 固定大小 WAL 回绕）一致，且副本与源内容一致；
+    撕裂则清场重拍（带短随机抖动），耗尽重试后抛出 ReaderError，绝不静默返回撕裂副本。
     """
 
-    def __init__(self, source: Path):
+    def __init__(self, source: Path, *, max_retries: int = 5):
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self.source = source
+        self.max_retries = max_retries
         self.temp: tempfile.TemporaryDirectory[str] | None = None
         self.path = source
 
     @staticmethod
-    def _fingerprints(paths: list[Path]) -> list[tuple[int, int]]:
-        marks: list[tuple[int, int]] = []
-        for path in paths:
+    def _fingerprints(paths: list[Path]) -> list[tuple[bool, int, int, int, int, int, bytes]]:
+        marks: list[tuple[bool, int, int, int, int, int, bytes]] = []
+        for idx, path in enumerate(paths):
             try:
-                st = path.stat()
+                if path.is_symlink():
+                    raise ReaderError(f"拒绝为符号链接创建只读快照：{path.name}", "symlink_path_rejected")
+                if idx > 0:
+                    with path.open("rb") as handle:
+                        st = os.fstat(handle.fileno())
+                        head = handle.read(_WAL_HEADER_BYTES)
+                else:
+                    st = path.stat()
+                    head = b""
             except FileNotFoundError:
-                marks.append((-1, -1))
+                marks.append((False, -1, -1, -1, -1, -1, b""))
                 continue
-            marks.append((st.st_size, int(st.st_mtime_ns)))
+            marks.append(
+                (True, st.st_dev, st.st_ino, st.st_size, int(st.st_mtime_ns), int(st.st_ctime_ns), head)
+            )
         return marks
+
+    @staticmethod
+    def _parity_keys(
+        marks: list[tuple[bool, int, int, int, int, int, bytes]],
+    ) -> list[tuple[bool, int, int, bytes]]:
+        return [
+            (exists, size, mtime_ns, head)
+            for exists, _dev, _ino, size, mtime_ns, _ctime, head in marks
+        ]
 
     def _consistency_paths(self, base: Path) -> list[Path]:
         return [base, Path(str(base) + "-wal")]
 
     def _collect(self, target_dir: Path) -> Path:
         target = target_dir / self.source.name
-        shutil.copy2(self.source, target)
-        for suffix in ("-wal", "-shm"):
-            companion = Path(str(self.source) + suffix)
-            if companion.exists():
-                shutil.copy2(companion, Path(str(target) + suffix))
+        _clone_or_copy(self.source, target)
+        wal = Path(str(self.source) + "-wal")
+        if wal.is_symlink():
+            raise ReaderError(f"拒绝为符号链接 WAL 创建只读快照：{wal.name}", "symlink_path_rejected")
+        if wal.exists():
+            try:
+                _clone_or_copy(wal, Path(str(target) + "-wal"))
+            except FileNotFoundError:
+                pass
         return target
 
     def __enter__(self) -> Path:
+        if self.source.is_symlink():
+            raise ReaderError(f"拒绝为符号链接创建只读快照：{self.source.name}", "symlink_path_rejected")
         self.temp = tempfile.TemporaryDirectory(prefix="rion-wechat-reader-")
         target_dir = Path(self.temp.name)
         try:
             if platform.system() == "Windows" and not windows_private_acl(target_dir, initialize=True):
                 raise ReaderError(permission_help(), "unsafe_key_permissions")
-            for attempt in range(4):
+            for attempt in range(self.max_retries):
                 before = self._fingerprints(self._consistency_paths(self.source))
                 self.path = self._collect(target_dir)
                 after = self._fingerprints(self._consistency_paths(self.source))
                 copied = self._fingerprints(self._consistency_paths(self.path))
-                if before == after == copied:
+                if before[0][0] and before == after and self._parity_keys(before) == self._parity_keys(copied):
                     return self.path
-                if attempt < 3:
-                    for candidate in [self.path] + [Path(str(self.path) + s) for s in ("-wal", "-shm")]:
-                        candidate.unlink(missing_ok=True)
-                    time.sleep(0.25)
-            return self.path
+                for candidate in [self.path] + [Path(str(self.path) + s) for s in ("-wal", "-shm")]:
+                    candidate.unlink(missing_ok=True)
+                if attempt + 1 < self.max_retries:
+                    time.sleep(random.uniform(_SNAPSHOT_JITTER_MIN_S, _SNAPSHOT_JITTER_MAX_S))
+            raise ReaderError(
+                f"只读快照连续 {self.max_retries} 次检测到源库并发写入撕裂，已中止读取：{self.source.name}",
+                "snapshot_torn",
+            )
         except ReaderError:
             self.temp.cleanup()
             self.temp = None
@@ -375,6 +456,7 @@ class Snapshot:
     def __exit__(self, *_: Any) -> None:
         if self.temp:
             self.temp.cleanup()
+            self.temp = None
 
 
 class DatabaseSet:
